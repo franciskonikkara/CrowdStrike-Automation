@@ -82,11 +82,41 @@ REQUEST_TIMEOUT = 15       # seconds per login attempt
 DELAY_BETWEEN   = 2.0      # seconds between login attempts (avoid lockouts)
 MAX_RETRIES     = 1        # retries per request
 
-# ── Column names ──────────────────────────────────────────────────────────────
-COL_DOMAIN   = "Domain where credentials used"
-COL_URL      = "Url where credentials used"
-COL_LOGINID  = "LoginID"
-COL_PASSWORD = "Password"
+# ── Column names — all known aliases from CrowdStrike Recon exports ──────────
+# The find_col() function tries all of these, so any variation works
+COL_DOMAIN_ALIASES   = [
+    "Domain where credentials used",
+    "domain where credentials used",
+    "Domain",
+    "domain",
+]
+COL_URL_ALIASES      = [
+    "URL where credentials used",
+    "Url where credentials used",
+    "url where credentials used",
+    "URL",
+    "url",
+]
+COL_LOGINID_ALIASES  = [
+    "Login ID",          # actual column name in your export
+    "LoginID",
+    "login id",
+    "loginid",
+    "Login Id",
+    "Email",             # fallback to Email if no Login ID
+    "email",
+    "Username",
+    "username",
+]
+COL_PASSWORD_ALIASES = [
+    "Pass word",         # actual column name in your export
+    "Password",
+    "pass word",
+    "password",
+    "Pass Word",
+    "passwd",
+    "pwd",
+]
 
 # ── AUTHORISED DOMAINS WHITELIST ─────────────────────────────────────────────
 # Add your own domains here. Script will REFUSE to test any domain
@@ -512,12 +542,21 @@ def check_password_strength(password: str) -> dict:
 # PART 6 — CSV Loading
 # ═════════════════════════════════════════════════════════════════════════════
 
-def find_col(df_cols, name):
-    if name in df_cols: return name
-    lower = {c.lower().strip(): c for c in df_cols}
-    if name.lower().strip() in lower: return lower[name.lower().strip()]
-    for col in df_cols:
-        if name.lower() in col.lower(): return col
+def find_col(df_cols, aliases: list):
+    """Try a list of alias names to find a column. Returns first match or None."""
+    lower_map = {c.lower().strip(): c for c in df_cols}
+    for alias in aliases:
+        # Exact match
+        if alias in df_cols:
+            return alias
+        # Case-insensitive match
+        if alias.lower().strip() in lower_map:
+            return lower_map[alias.lower().strip()]
+    # Partial match fallback (last resort)
+    for alias in aliases:
+        for col in df_cols:
+            if alias.lower() in col.lower():
+                return col
     return None
 
 
@@ -535,16 +574,21 @@ def load_csv_file(path: str):
             log.warning(f"Empty or unreadable: {path}")
             return None
 
-        domain_col   = find_col(df.columns, COL_DOMAIN)
-        url_col      = find_col(df.columns, COL_URL)
-        loginid_col  = find_col(df.columns, COL_LOGINID)
-        password_col = find_col(df.columns, COL_PASSWORD)
+        log.info(f"Columns in {os.path.basename(path)}: {list(df.columns)}")
+
+        domain_col   = find_col(df.columns, COL_DOMAIN_ALIASES)
+        url_col      = find_col(df.columns, COL_URL_ALIASES)
+        loginid_col  = find_col(df.columns, COL_LOGINID_ALIASES)
+        password_col = find_col(df.columns, COL_PASSWORD_ALIASES)
+
+        log.info(f"  Mapped → LoginID: '{loginid_col}' | Password: '{password_col}' | "
+                 f"Domain: '{domain_col}' | URL: '{url_col}'")
 
         missing = []
-        if not loginid_col:                missing.append(f"'{COL_LOGINID}'")
-        if not domain_col and not url_col: missing.append(f"'{COL_DOMAIN}' or '{COL_URL}'")
+        if not loginid_col:                missing.append("LoginID / Login ID / Email")
+        if not domain_col and not url_col: missing.append("Domain or URL column")
         if missing:
-            log.error(f"Missing columns in {os.path.basename(path)}: {missing}")
+            log.error(f"Could not find required columns in {os.path.basename(path)}: {missing}")
             log.error(f"Columns found: {list(df.columns)}")
             return None
 
@@ -753,7 +797,12 @@ if __name__ == "__main__":
     OUTPUT_FILE = args.output
 
     if args.domain:
-        AUTHORISED_DOMAINS.extend(args.domain)
+        for d in args.domain:
+            # Support comma-separated or space-separated domains in one argument
+            for part in re.split(r'[,\s]+', d):
+                part = part.strip()
+                if part:
+                    AUTHORISED_DOMAINS.append(part)
 
     if args.allow_all:
         AUTHORISED_DOMAINS.clear()
@@ -773,3 +822,4 @@ if __name__ == "__main__":
             sys.exit(1)
 
     run_login_triage(input_files)
+
