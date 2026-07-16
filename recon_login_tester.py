@@ -78,9 +78,27 @@ log = logging.getLogger(__name__)
 
 # ── Config ────────────────────────────────────────────────────────────────────
 OUTPUT_FILE     = "recon_login_results.xlsx"
-REQUEST_TIMEOUT = 15       # seconds per login attempt
-DELAY_BETWEEN   = 2.0      # seconds between login attempts (avoid lockouts)
-MAX_RETRIES     = 1        # retries per request
+
+# ── Timeout settings ──────────────────────────────────────────────────────────
+# How long to wait for a single HTTP response (connect + read), in seconds.
+# If the site doesn't respond within this time → marked TIMED OUT, move on.
+CONNECT_TIMEOUT = 8        # seconds to wait for the TCP connection to open
+READ_TIMEOUT    = 10       # seconds to wait for the server response body
+REQUEST_TIMEOUT = (CONNECT_TIMEOUT, READ_TIMEOUT)   # tuple passed to requests
+
+# How long to spend on ONE domain overall (all login path probes combined).
+# If the domain keeps timing out and hits this wall-clock limit → give up.
+DOMAIN_WALL_CLOCK_LIMIT = 45   # seconds total per domain before abandoning
+
+# ── Retry settings ────────────────────────────────────────────────────────────
+# Retries only apply to network/server errors (5xx, connection reset).
+# A rejected login (FAILURE) is NOT retried — wrong credentials stay wrong.
+MAX_LOGIN_RETRIES  = 2     # retry up to 2x on network errors only
+RETRY_WAIT_SECONDS = 3     # wait between retries
+RETRY_ON_STATUS    = [500, 502, 503, 504]   # server errors worth retrying
+
+# ── Delay between tests ───────────────────────────────────────────────────────
+DELAY_BETWEEN   = 2.0      # seconds between each credential test (avoid lockouts)
 
 # ── Column names — all known aliases from CrowdStrike Recon exports ──────────
 # The find_col() function tries all of these, so any variation works
@@ -213,8 +231,13 @@ def build_session():
         "Accept-Encoding": "gzip, deflate, br",
         "Connection":      "keep-alive",
     })
-    retry = Retry(total=MAX_RETRIES, backoff_factor=1,
-                  status_forcelist=[500, 502, 503, 504])
+    retry = Retry(
+        total=MAX_LOGIN_RETRIES,
+        backoff_factor=RETRY_WAIT_SECONDS,
+        status_forcelist=RETRY_ON_STATUS,
+        allowed_methods=["GET", "POST"],
+        raise_on_status=False,
+    )
     session.mount("https://", HTTPAdapter(max_retries=retry))
     session.mount("http://",  HTTPAdapter(max_retries=retry))
     return session
@@ -264,38 +287,55 @@ def normalize_url(raw: str) -> str:
 def find_login_page(session, domain: str, original_url: str) -> tuple[str | None, dict]:
     """
     Find the login page for a domain.
-    Returns (login_url, form_fields_dict) or (None, {})
+    Respects DOMAIN_WALL_CLOCK_LIMIT — if the domain is too slow overall, give up.
+    Returns (login_url, site_cfg_dict) or (None, {})
     """
-    # Check site-specific config first
+    # Site-specific config takes priority
     cfg = SITE_CONFIGS.get(domain, {})
     if cfg.get("login_url"):
         login_url = f"https://{domain}{cfg['login_url']}"
         return login_url, cfg
 
-    # Try the original URL first
     candidates = []
     if original_url and original_url not in ("", "nan"):
         candidates.append(normalize_url(original_url))
-
-    # Then try common paths
     for path in LOGIN_PATHS:
         candidates.append(f"https://{domain}{path}")
 
+    wall_start = time.time()
+
     for url in candidates:
+        # Abandon this domain if we've already spent too long on it
+        elapsed = time.time() - wall_start
+        if elapsed >= DOMAIN_WALL_CLOCK_LIMIT:
+            log.warning(f"Domain wall-clock limit ({DOMAIN_WALL_CLOCK_LIMIT}s) "
+                        f"reached while probing {domain} — giving up.")
+            return None, {}
+
         try:
             resp = session.get(url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
             body = resp.text.lower()
-            # Check if this looks like a login page
             has_password_field = any(
-                f'type="password"' in body or
-                f"name=\"{pf}\"" in body or
+                'type="password"' in body or
+                f'name="{pf}"' in body or
                 f"name='{pf}'" in body
                 for pf in PASSWORD_FIELDS
             )
             if has_password_field or resp.status_code in (200, 401):
-                log.debug(f"Login page found: {url}")
+                log.debug(f"Login page found: {url} ({time.time()-wall_start:.1f}s)")
                 return url, {}
-        except Exception:
+
+        except requests.exceptions.ConnectTimeout:
+            log.debug(f"Connect timeout probing {url} — trying next path")
+            continue
+        except requests.exceptions.ReadTimeout:
+            log.debug(f"Read timeout probing {url} — trying next path")
+            continue
+        except requests.exceptions.ConnectionError:
+            log.debug(f"Connection error probing {url} — trying next path")
+            continue
+        except Exception as e:
+            log.debug(f"Error probing {url}: {e}")
             continue
 
     return None, {}
@@ -345,120 +385,190 @@ def extract_form_fields(session, login_url: str) -> dict:
 def attempt_login(loginid: str, password: str, domain: str,
                   original_url: str) -> dict:
     """
-    Attempt login and return result dict with:
-      login_result   : SUCCESS / FAILURE / ERROR / SKIPPED
-      status_code    : HTTP status of login response
-      redirect_url   : Where we ended up after login
-      signal_matched : Which signal triggered the verdict
-      login_url_used : The URL we posted credentials to
-      cookies_set    : Whether session/auth cookies were issued
+    Attempt login with timeout and retry logic:
+      - Each HTTP request respects CONNECT_TIMEOUT and READ_TIMEOUT.
+      - If the domain doesn't respond within DOMAIN_WALL_CLOCK_LIMIT seconds
+        total, the whole domain is abandoned with result TIMED OUT.
+      - On network/server errors (not credential failures), retries up to
+        MAX_LOGIN_RETRIES times with RETRY_WAIT_SECONDS between each.
+      - A credential FAILURE (wrong password detected) is never retried.
     """
     result = {
-        "login_result":   "ERROR",
-        "status_code":    None,
-        "redirect_url":   "",
-        "signal_matched": "",
-        "login_url_used": "",
-        "cookies_set":    False,
+        "login_result":    "ERROR",
+        "status_code":     None,
+        "redirect_url":    "",
+        "signal_matched":  "",
+        "login_url_used":  "",
+        "cookies_set":     False,
+        "attempts_made":   0,
+        "time_taken_secs": 0.0,
     }
 
-    # Safety check — only test authorised domains
+    # Safety check
     if not is_authorised(domain):
         result["login_result"]   = "SKIPPED"
         result["signal_matched"] = "Domain not in authorised whitelist"
         return result
 
-    session = build_session()
+    overall_start = time.time()
+    session       = build_session()
 
     try:
-        # ── Step 1: Find login page ──────────────────────────────
+        # ── Step 1: Find login page (with wall-clock timeout) ─────
         login_url, site_cfg = find_login_page(session, domain, original_url)
 
+        elapsed = time.time() - overall_start
         if not login_url:
-            result["login_result"]   = "ERROR"
-            result["signal_matched"] = "No login page found on domain"
+            if elapsed >= DOMAIN_WALL_CLOCK_LIMIT:
+                result["login_result"]   = "TIMED OUT"
+                result["signal_matched"] = (
+                    f"Domain did not respond within {DOMAIN_WALL_CLOCK_LIMIT}s — skipped"
+                )
+            else:
+                result["login_result"]   = "ERROR"
+                result["signal_matched"] = "No login page found on domain"
+            result["time_taken_secs"] = round(elapsed, 1)
             return result
 
         result["login_url_used"] = login_url
 
-        # ── Step 2: GET the login page (grab CSRF tokens etc.) ──
+        # ── Step 2: GET login page for CSRF tokens ────────────────
         hidden_fields = extract_form_fields(session, login_url)
 
-        # ── Step 3: Build the POST payload ──────────────────────
-        # Determine field names
+        # ── Step 3: Build POST payload ────────────────────────────
         u_field = site_cfg.get("username_field", USERNAME_FIELDS[0])
         p_field = site_cfg.get("password_field", PASSWORD_FIELDS[0])
-
-        payload = {**hidden_fields}  # Start with hidden fields (CSRF etc.)
-
-        # Add any site-specific extra data
+        payload = {**hidden_fields}
         if site_cfg.get("extra_data"):
             payload.update(site_cfg["extra_data"])
-
-        # Add credentials
         payload[u_field] = loginid
         payload[p_field] = password
 
-        # ── Step 4: POST credentials ─────────────────────────────
-        resp = session.post(
-            login_url,
-            data=payload,
-            timeout=REQUEST_TIMEOUT,
-            allow_redirects=True,
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Referer":       login_url,
-                "Origin":        f"https://{domain}",
-            }
-        )
+        # ── Step 4: POST with retry loop ──────────────────────────
+        last_exception = None
+        resp           = None
 
+        for attempt in range(1, MAX_LOGIN_RETRIES + 2):  # +2 = initial + retries
+            result["attempts_made"] = attempt
+
+            # Check overall wall-clock before each attempt
+            elapsed = time.time() - overall_start
+            if elapsed >= DOMAIN_WALL_CLOCK_LIMIT:
+                result["login_result"]   = "TIMED OUT"
+                result["signal_matched"] = (
+                    f"Abandoned after {elapsed:.0f}s "
+                    f"(limit: {DOMAIN_WALL_CLOCK_LIMIT}s) on attempt {attempt}"
+                )
+                result["time_taken_secs"] = round(elapsed, 1)
+                return result
+
+            try:
+                resp = session.post(
+                    login_url,
+                    data=payload,
+                    timeout=REQUEST_TIMEOUT,
+                    allow_redirects=True,
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Referer":      login_url,
+                        "Origin":       f"https://{domain}",
+                    }
+                )
+
+                # Got a response — break out of retry loop
+                # (retries are only for no-response / server errors)
+                if resp.status_code not in RETRY_ON_STATUS:
+                    break
+
+                # Server error — worth retrying
+                log.warning(
+                    f"Server error {resp.status_code} on attempt {attempt}/{MAX_LOGIN_RETRIES+1} "
+                    f"for {domain} — waiting {RETRY_WAIT_SECONDS}s before retry"
+                )
+                if attempt <= MAX_LOGIN_RETRIES:
+                    time.sleep(RETRY_WAIT_SECONDS)
+
+            except requests.exceptions.ConnectTimeout:
+                last_exception = f"Connect timeout after {CONNECT_TIMEOUT}s"
+                log.warning(f"Attempt {attempt}: connect timeout on {domain}")
+                if attempt <= MAX_LOGIN_RETRIES:
+                    time.sleep(RETRY_WAIT_SECONDS)
+
+            except requests.exceptions.ReadTimeout:
+                last_exception = f"Read timeout after {READ_TIMEOUT}s"
+                log.warning(f"Attempt {attempt}: read timeout on {domain}")
+                if attempt <= MAX_LOGIN_RETRIES:
+                    time.sleep(RETRY_WAIT_SECONDS)
+
+            except requests.exceptions.ConnectionError as e:
+                last_exception = f"Connection error: {e}"
+                log.warning(f"Attempt {attempt}: connection error on {domain}")
+                if attempt <= MAX_LOGIN_RETRIES:
+                    time.sleep(RETRY_WAIT_SECONDS)
+
+        # All retries exhausted with no response
+        if resp is None:
+            elapsed = time.time() - overall_start
+            result["login_result"]    = "TIMED OUT"
+            result["signal_matched"]  = (
+                f"No response after {result['attempts_made']} attempt(s) — "
+                f"{last_exception or 'unknown error'}"
+            )
+            result["time_taken_secs"] = round(elapsed, 1)
+            return result
+
+        # ── Step 5: Evaluate the response ─────────────────────────
         result["status_code"]  = resp.status_code
         result["redirect_url"] = resp.url
-        final_url  = resp.url.lower()
-        body_lower = resp.text.lower()
+        final_url              = resp.url.lower()
+        body_lower             = resp.text.lower()
 
-        # ── Step 5: Check if auth cookies were issued ────────────
         auth_cookie_names = ["session", "auth", "token", "jwt", "access",
                              "sid", "sessionid", "PHPSESSID", "ASP.NET_SessionId"]
         result["cookies_set"] = any(
-            any(ck in c.name for ck in auth_cookie_names)
+            any(ck.lower() in c.name.lower() for ck in auth_cookie_names)
             for c in session.cookies
         )
 
-        # ── Step 6: Check site-specific success/failure ──────────
+        # Site-specific checks first
         if site_cfg.get("success_url_contains"):
             if site_cfg["success_url_contains"] in resp.url:
                 result["login_result"]   = "SUCCESS"
                 result["signal_matched"] = f"Redirected to {resp.url}"
+                result["time_taken_secs"] = round(time.time() - overall_start, 1)
                 return result
 
         if site_cfg.get("failure_text"):
             if site_cfg["failure_text"].lower() in body_lower:
                 result["login_result"]   = "FAILURE"
                 result["signal_matched"] = f"Failure text: '{site_cfg['failure_text']}'"
+                result["time_taken_secs"] = round(time.time() - overall_start, 1)
                 return result
 
-        # ── Step 7: Generic failure signals ─────────────────────
+        # Generic failure signals
         for signal in FAILURE_SIGNALS:
             if signal.lower() in body_lower or signal.lower() in final_url:
                 result["login_result"]   = "FAILURE"
                 result["signal_matched"] = f"Failure signal: '{signal}'"
+                result["time_taken_secs"] = round(time.time() - overall_start, 1)
                 return result
 
-        # ── Step 8: Generic success signals ─────────────────────
+        # Generic success signals
         for signal in SUCCESS_SIGNALS:
             if signal.lower() in final_url or signal.lower() in body_lower:
                 result["login_result"]   = "SUCCESS"
                 result["signal_matched"] = f"Success signal: '{signal}'"
+                result["time_taken_secs"] = round(time.time() - overall_start, 1)
                 return result
 
-        # ── Step 9: Cookie-based determination ───────────────────
+        # Cookie-based determination
         if result["cookies_set"] and resp.status_code in (200, 302):
             result["login_result"]   = "SUCCESS"
             result["signal_matched"] = "Auth cookie issued after login"
+            result["time_taken_secs"] = round(time.time() - overall_start, 1)
             return result
 
-        # ── Step 10: Status code fallback ────────────────────────
+        # Status code fallback
         if resp.status_code == 401:
             result["login_result"]   = "FAILURE"
             result["signal_matched"] = "HTTP 401 Unauthorized"
@@ -472,16 +582,11 @@ def attempt_login(loginid: str, password: str, domain: str,
             result["login_result"]   = "ERROR"
             result["signal_matched"] = f"Unexpected HTTP {resp.status_code}"
 
-    except requests.exceptions.ConnectionError:
-        result["login_result"]   = "ERROR"
-        result["signal_matched"] = "Connection refused / domain unreachable"
-    except requests.exceptions.Timeout:
-        result["login_result"]   = "ERROR"
-        result["signal_matched"] = "Request timed out"
     except Exception as e:
         result["login_result"]   = "ERROR"
-        result["signal_matched"] = f"Exception: {str(e)}"
+        result["signal_matched"] = f"Unexpected error: {str(e)}"
 
+    result["time_taken_secs"] = round(time.time() - overall_start, 1)
     return result
 
 
@@ -686,7 +791,7 @@ def run_login_triage(input_paths: list[str]):
     out_df = pd.DataFrame(results)
 
     col_order = [
-        "login_result", "signal_matched",
+        "login_result", "signal_matched", "attempts_made", "time_taken_secs",
         "LoginID", "Domain", "URL", "source_file",
         "login_url_used", "status_code", "redirect_url", "cookies_set",
         "hibp_pwned", "hibp_breach_count",
@@ -698,21 +803,26 @@ def run_login_triage(input_paths: list[str]):
 
     success   = len(out_df[out_df["login_result"] == "SUCCESS"])
     failure   = len(out_df[out_df["login_result"] == "FAILURE"])
-    unknown   = len(out_df[out_df["login_result"].str.contains("UNKNOWN", na=False)])
+    unknown   = len(out_df[out_df["login_result"].str.contains("UNKNOWN",   na=False)])
     skipped   = len(out_df[out_df["login_result"] == "SKIPPED"])
+    timed_out = len(out_df[out_df["login_result"] == "TIMED OUT"])
     error     = len(out_df[out_df["login_result"] == "ERROR"])
 
     summary_df = pd.DataFrame({
         "Metric": [
             "Run Date", "Input Files", "Total Credentials",
             "SUCCESS (login worked)", "FAILURE (login rejected)",
-            "UNKNOWN (manual review)", "SKIPPED (not authorised)",
-            "ERROR (site unreachable)"
+            "UNKNOWN (manual review)", "TIMED OUT (domain too slow)",
+            "SKIPPED (not authorised)", "ERROR (site unreachable)",
+            "Connect timeout (secs)", "Read timeout (secs)",
+            "Domain wall-clock limit (secs)", "Max retries per login"
         ],
         "Value": [
             datetime.now().strftime("%Y-%m-%d %H:%M"),
             len(input_paths), total,
-            success, failure, unknown, skipped, error
+            success, failure, unknown, timed_out, skipped, error,
+            CONNECT_TIMEOUT, READ_TIMEOUT,
+            DOMAIN_WALL_CLOCK_LIMIT, MAX_LOGIN_RETRIES
         ]
     })
 
@@ -725,11 +835,12 @@ def run_login_triage(input_paths: list[str]):
         out_df.to_excel(    writer, sheet_name="All Results",  index=False)
 
         for label, sheet in [
-            ("SUCCESS", "SUCCESS — Act Now"),
-            ("FAILURE", "FAILURE"),
-            ("UNKNOWN", "UNKNOWN — Review"),
-            ("SKIPPED", "SKIPPED"),
-            ("ERROR",   "ERROR"),
+            ("SUCCESS",   "SUCCESS — Act Now"),
+            ("FAILURE",   "FAILURE"),
+            ("UNKNOWN",   "UNKNOWN — Review"),
+            ("TIMED OUT", "TIMED OUT"),
+            ("SKIPPED",   "SKIPPED"),
+            ("ERROR",     "ERROR"),
         ]:
             subset = out_df[out_df["login_result"].str.contains(label, na=False)]
             if not subset.empty:
@@ -739,11 +850,12 @@ def run_login_triage(input_paths: list[str]):
         ws         = writer.sheets["All Results"]
         result_col = list(out_df.columns).index("login_result") + 1
         fill_map   = {
-            "SUCCESS": ("FF3B30", "FFFFFF"),  # Red  — credential works, act now
-            "FAILURE": ("34C759", "FFFFFF"),  # Green — rejected
-            "UNKNOWN": ("FFD60A", "000000"),  # Yellow — unclear
-            "SKIPPED": ("8E8E93", "FFFFFF"),  # Grey — not tested
-            "ERROR":   ("FF9500", "FFFFFF"),  # Orange — site issue
+            "SUCCESS":   ("FF3B30", "FFFFFF"),  # Red    — credential works
+            "FAILURE":   ("34C759", "FFFFFF"),  # Green  — rejected
+            "UNKNOWN":   ("FFD60A", "000000"),  # Yellow — unclear
+            "TIMED OUT": ("AF52DE", "FFFFFF"),  # Purple — domain too slow
+            "SKIPPED":   ("8E8E93", "FFFFFF"),  # Grey   — not tested
+            "ERROR":     ("FF9500", "FFFFFF"),  # Orange — site issue
         }
         for row_idx in range(2, len(out_df) + 2):
             cell = ws.cell(row=row_idx, column=result_col)
@@ -770,8 +882,11 @@ def run_login_triage(input_paths: list[str]):
     print(f"  SUCCESS      : {success}  ← credentials that WORKED")
     print(f"  FAILURE      : {failure}  ← credentials rejected")
     print(f"  UNKNOWN      : {unknown}  ← need manual review")
+    print(f"  TIMED OUT    : {timed_out}  ← domain too slow, skipped")
     print(f"  SKIPPED      : {skipped}  ← domain not authorised")
-    print(f"  ERROR        : {error}   ← site unreachable")
+    print(f"  ERROR        : {error}  ← site unreachable")
+    print(f"  Timeouts     : connect={CONNECT_TIMEOUT}s  read={READ_TIMEOUT}s  "
+          f"domain-limit={DOMAIN_WALL_CLOCK_LIMIT}s  retries={MAX_LOGIN_RETRIES}")
     print("=" * 65 + "\n")
 
     return out_df
@@ -822,4 +937,3 @@ if __name__ == "__main__":
             sys.exit(1)
 
     run_login_triage(input_files)
-
